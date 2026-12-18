@@ -525,6 +525,32 @@ class AppTests(unittest.TestCase):
         )
         self.assertIn("membatasi request", message.lower())
 
+    def test_instagram_empty_media_error_is_actionable_when_impersonation_available(self):
+        raw = (
+            "ERROR: [Instagram] DhCTo5KzlvE: Instagram sent an empty media response. "
+            "Check if this post is accessible in your browser without being logged-in. "
+            "If it is not, then use --cookies-from-browser or --cookies for the authentication."
+        )
+        with patch.object(media_app, "_impersonation_available", return_value=True):
+            message = media_app._friendly_error(Exception(raw))
+        self.assertIn("instagram", message.lower())
+        self.assertIn("cookies", message.lower())
+        self.assertNotIn("--cookies-from-browser", message)
+        self.assertNotIn("yt-dlp -U", message)
+
+    def test_instagram_empty_media_error_explains_missing_curl_cffi(self):
+        raw = "ERROR: [Instagram] DhCTo5KzlvE: Instagram sent an empty media response."
+        with patch.object(media_app, "_impersonation_available", return_value=False):
+            message = media_app._friendly_error(Exception(raw))
+        self.assertIn("curl_cffi", message)
+        self.assertIn("requirements.txt", message)
+
+    def test_health_reports_impersonation_availability(self):
+        self.assertTrue(media_app._impersonation_available())
+        self.assertTrue(self.client.get("/api/health").get_json()["impersonation"])
+        with patch.object(media_app, "_impersonation_available", return_value=False):
+            self.assertFalse(self.client.get("/api/health").get_json()["impersonation"])
+
     def test_missing_browser_cookie_database_is_actionable(self):
         message = media_app._friendly_error(
             Exception('could not find chrome cookies database in "/tmp/chrome"')
@@ -635,6 +661,97 @@ class NetworkGuardTests(unittest.TestCase):
             "([Errno -2] Alamat jaringan privat atau lokal tidak diizinkan.)"
         ))
         self.assertEqual(message, media_app.PRIVATE_NETWORK_MESSAGE)
+
+    def test_curl_resolve_entries_formats_public_addresses_and_rejects_private_targets(self):
+        def resolver(host, *args, **kwargs):
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:4860:4860::8888", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.5", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            ]
+
+        with patch.object(media_app, "_system_getaddrinfo", resolver), media_app._public_network_only():
+            self.assertEqual(
+                media_app._curl_resolve_entries("https://cdn.example.com/media"),
+                ["cdn.example.com:443:[2001:4860:4860::8888],93.184.216.34"],
+            )
+            self.assertEqual(media_app._curl_resolve_entries("https://93.184.216.34/media"), [])
+            with self.assertRaises(media_app.BlockedAddressError):
+                media_app._curl_resolve_entries("http://127.0.0.1/secret")
+            with self.assertRaises(media_app.BlockedAddressError):
+                media_app._curl_resolve_entries("http://[::1]/secret")
+            with self.assertRaises(media_app.BlockedAddressError):
+                media_app._curl_resolve_entries("file:///etc/passwd")
+
+    def test_curl_cffi_guard_blocks_private_host_and_private_redirect(self):
+        from yt_dlp.networking import Request
+        from yt_dlp.networking._curlcffi import CurlCFFIRH
+        from yt_dlp.networking.exceptions import TransportError
+
+        requested_paths = []
+        seen_headers = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested_paths.append(self.path)
+                seen_headers[self.path] = dict(self.headers)
+                if self.path == "/to-private":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://internal.test:{self.server.server_port}/secret")
+                    self.end_headers()
+                elif self.path == "/to-public":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://public2.test:{self.server.server_port}/final")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        environment = {key: value for key, value in os.environ.items() if not key.lower().endswith("_proxy")}
+        resolver = fake_resolver({
+            "public.test": "127.0.0.1",
+            "public2.test": "127.0.0.1",
+            "internal.test": "127.0.0.2",
+        })
+
+        logger = SimpleNamespace(
+            debug=lambda *args, **kwargs: None,
+            trace=lambda *args, **kwargs: None,
+            stdout=lambda *args, **kwargs: None,
+            stderr=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+            error=lambda *args, **kwargs: None,
+        )
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.object(media_app, "_system_getaddrinfo", resolver), \
+                patch.object(media_app, "_is_public_address", lambda address: address == "127.0.0.1"), \
+                media_app._public_network_only(), \
+                CurlCFFIRH(logger=logger) as handler:
+            with self.assertRaises(TransportError) as blocked:
+                handler.send(Request(f"http://internal.test:{server.server_port}/secret"))
+            self.assertIn(media_app.PRIVATE_NETWORK_MESSAGE, str(blocked.exception))
+
+            with self.assertRaises(TransportError) as redirect_blocked:
+                handler.send(Request(f"http://public.test:{server.server_port}/to-private"))
+            self.assertIn(media_app.PRIVATE_NETWORK_MESSAGE, str(redirect_blocked.exception))
+            self.assertEqual(requested_paths, ["/to-private"])
+
+            response = handler.send(Request(
+                f"http://public.test:{server.server_port}/to-public",
+                headers={"Authorization": "Bearer secret"},
+            ))
+            with response:
+                self.assertEqual(response.read(), b"ok")
+            self.assertEqual(requested_paths, ["/to-private", "/to-public", "/final"])
+            self.assertNotIn("Authorization", seen_headers["/final"])
 
 
 class CleanupTests(unittest.TestCase):

@@ -415,6 +415,145 @@ def _public_network_only():
         _egress_state.public_only = previous
 
 
+CURL_MAX_REDIRECTS = 5
+
+
+def _curl_resolve_entries(url: str) -> list[str]:
+    """Return CURLOPT_RESOLVE entries that pin a URL's host to public addresses.
+
+    The lookup goes through ``socket.getaddrinfo`` and therefore through the
+    public-only filter above, which raises when only private answers remain.
+    """
+
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
+        raise BlockedAddressError(socket.EAI_NONAME, PRIVATE_NETWORK_MESSAGE)
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_address(host):
+            raise BlockedAddressError(socket.EAI_NONAME, PRIVATE_NETWORK_MESSAGE)
+        return []
+    addresses = []
+    for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        address = item[4][0]
+        address = f"[{address}]" if ":" in address else address
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise BlockedAddressError(socket.EAI_NONAME, PRIVATE_NETWORK_MESSAGE)
+    return [f"{host}:{port}:{','.join(addresses)}"]
+
+
+def _register_curl_public_only_guard() -> None:
+    """Keep browser-impersonating requests inside the public-network rule.
+
+    yt-dlp needs curl_cffi to impersonate a browser; Instagram, for one, only
+    answers its post query to such requests. libcurl resolves hostnames on its
+    own, so the ``socket.getaddrinfo`` filter above never sees those lookups.
+    While a media request runs, every curl request is pinned to addresses that
+    passed the filter, and redirects are followed here one hop at a time so each
+    new host is checked as well. A configured proxy resolves hosts itself and
+    must enforce the same rule, as with the other HTTP clients.
+    """
+
+    try:
+        from curl_cffi.const import CurlOpt
+        from yt_dlp.networking import _curlcffi
+        from yt_dlp.networking._helper import get_redirect_method
+        from yt_dlp.networking.exceptions import HTTPError, TransportError
+        from yt_dlp.utils.networking import select_proxy
+    except ImportError:
+        return
+
+    handler_class = getattr(_curlcffi, "CurlCFFIRH", None)
+    if handler_class is None or getattr(handler_class._send, "_linkdrop_public_only", False):
+        return
+
+    original_get_instance = handler_class._get_instance
+    original_send = handler_class._send
+    curl_state = threading.local()
+
+    def get_instance(handler, *args, **kwargs):
+        session = original_get_instance(handler, *args, **kwargs)
+        if not hasattr(session, "_linkdrop_curl_options"):
+            session._linkdrop_curl_options = dict(session.curl_options or {})
+        options = dict(session._linkdrop_curl_options)
+        resolve = getattr(curl_state, "resolve", None)
+        if resolve is not None:
+            options[CurlOpt.FOLLOWLOCATION] = 0
+            if resolve:
+                options[CurlOpt.RESOLVE] = resolve
+        session.curl_options = options
+        return session
+
+    def redirected_request(request, status: int, location: str):
+        redirected = request.copy()
+        redirected.url = urljoin(request.url, location)
+        method = get_redirect_method(request.method, status)
+        if method != request.method:
+            redirected.data = None
+            redirected.method = method
+            for header in ("Content-Type", "Content-Length"):
+                redirected.headers.pop(header, None)
+        if urlparse(redirected.url).netloc != urlparse(request.url).netloc:
+            for header in ("Authorization", "Cookie"):
+                redirected.headers.pop(header, None)
+        return redirected
+
+    def send(handler, request):
+        if not getattr(_egress_state, "public_only", False):
+            curl_state.resolve = None
+            return original_send(handler, request)
+
+        current = request
+        for hop in range(CURL_MAX_REDIRECTS + 1):
+            if select_proxy(current.url, handler._get_proxies(current)):
+                curl_state.resolve = None
+                return original_send(handler, current)
+            try:
+                curl_state.resolve = _curl_resolve_entries(current.url)
+            except BlockedAddressError as exc:
+                raise TransportError(PRIVATE_NETWORK_MESSAGE, cause=exc) from exc
+            except (OSError, ValueError) as exc:
+                raise TransportError(cause=exc) from exc
+            try:
+                return original_send(handler, current)
+            except HTTPError as exc:
+                location = exc.response.headers.get("Location")
+                if exc.status not in {301, 302, 303, 307, 308} or not location:
+                    raise
+                if hop == CURL_MAX_REDIRECTS:
+                    raise HTTPError(exc.response, redirect_loop=True) from exc
+                exc.close()
+                current = redirected_request(current, exc.status, location)
+            finally:
+                curl_state.resolve = None
+        raise TransportError("Terlalu banyak redirect dari sumber media.")
+
+    send._linkdrop_public_only = True
+    handler_class._get_instance = get_instance
+    handler_class._send = send
+
+
+_register_curl_public_only_guard()
+
+
+@functools.lru_cache(maxsize=1)
+def _impersonation_available() -> bool:
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            return bool(ydl._impersonate_target_available(ImpersonateTarget()))
+    except Exception:
+        return False
+
+
 def _json_body():
     return request.get_json(silent=True) or {}
 
@@ -436,6 +575,18 @@ def _friendly_error(exc: Exception) -> str:
     if "rate-limit reached or login required" in lowered:
         return (
             "Instagram membatasi request server atau meminta sesi login. "
+            "Coba lagi nanti, atau konfigurasi cookies Instagram pada server."
+        )
+    if "instagram sent an empty media response" in lowered:
+        if not _impersonation_available():
+            return (
+                "Server belum dapat meniru browser (paket curl_cffi tidak terpasang), "
+                "sehingga Instagram tidak mengirim data postingan. Perbarui dependensi server "
+                "dengan pip install -r requirements.txt atau build ulang image Docker."
+            )
+        return (
+            "Instagram tidak mengirim data postingan ini ke server. Postingan mungkin privat, "
+            "dibatasi usia atau wilayah, atau Instagram sedang membatasi IP server. "
             "Coba lagi nanti, atau konfigurasi cookies Instagram pada server."
         )
     if "could not find" in lowered and "cookies database" in lowered:
@@ -2360,6 +2511,7 @@ def health():
         "runtime": "vercel" if IS_VERCEL else "local",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "js_runtime": next(iter(js_runtimes), None),
+        "impersonation": _impersonation_available(),
         "subtitle_burn": _subtitle_burn_supported(),
         "max_file_mb": MAX_MEDIA_BYTES // (1024 * 1024),
         "batch_limit_mb": _batch_storage_limit() // (1024 * 1024),
