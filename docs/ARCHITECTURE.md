@@ -98,7 +98,7 @@ An `.mp4` extension does not guarantee that a device can decode the streams insi
 ## Security boundaries
 
 - Signed tokens expire and cannot be modified without invalidating the signature.
-- URL validation rejects private destinations before work starts. While yt-dlp and the photo downloader run, every DNS lookup made by the request thread drops private and local addresses, so redirects, manifests, fragments, and DNS answers that change after validation cannot reach the internal network. A configured outbound proxy resolves hostnames itself and must enforce the same rule.
+- URL validation rejects private destinations before work starts. While yt-dlp and the photo downloader run, every DNS lookup made by the request thread drops private and local addresses, so redirects, manifests, fragments, and DNS answers that change after validation cannot reach the internal network. Browser-impersonating requests through `curl_cffi` bypass Python's DNS resolver, so they are pinned to addresses vetted by the same filter (`CURLOPT_RESOLVE`) and have their redirects followed one hop at a time. A configured outbound proxy resolves hostnames itself and must enforce the same rule.
 - An optional password (`ACCESS_PASSWORD`) and per-client rate limits protect public deployments.
 - Secrets and cookies remain server-side.
 - Response headers disable caching and MIME sniffing for generated downloads.

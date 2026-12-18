@@ -258,7 +258,7 @@ refresh_ytdlp() {
     last="$(cat "$YTDLP_STAMP" 2>/dev/null || echo 0)"
     [ $((now - last)) -ge 86400 ] || return 0
     before="$("$VENV_DIR/bin/python" -m pip show yt-dlp 2>/dev/null | sed -n 's/^Version: //p')"
-    pip_install --upgrade "yt-dlp[default]" || { log "yt-dlp gagal diperbarui; dicoba lagi nanti."; return 0; }
+    pip_install --upgrade "yt-dlp[default,curl-cffi]" || { log "yt-dlp gagal diperbarui; dicoba lagi nanti."; return 0; }
     echo "$now" > "$YTDLP_STAMP"
     after="$("$VENV_DIR/bin/python" -m pip show yt-dlp 2>/dev/null | sed -n 's/^Version: //p')"
     [ "$before" != "$after" ] || return 0
@@ -268,7 +268,7 @@ refresh_ytdlp() {
         log "Linkdrop berjalan dengan yt-dlp $after."
     else
         log "Linkdrop tidak merespons dengan yt-dlp $after; kembali ke $before."
-        pip_install "yt-dlp[default]==$before"
+        pip_install "yt-dlp[default,curl-cffi]==$before"
         restart_server
         wait_healthy || log "Linkdrop masih tidak merespons. Periksa $LOG_DIR/server.log"
     fi
