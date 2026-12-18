@@ -234,6 +234,76 @@ def _register_instagram_image_support() -> None:
 
 _register_instagram_image_support()
 
+INSTAGRAM_STALE_COOKIES_MESSAGE = (
+    "Sesi cookies Instagram di server sudah kedaluwarsa atau dinonaktifkan oleh Instagram. "
+    "Login ulang di browser, ekspor cookies.txt baru, lalu perbarui pengaturan cookies di server."
+)
+
+
+def _register_instagram_stale_cookie_recovery() -> None:
+    """Recover when Instagram answers an expired session cookie with HTML.
+
+    yt-dlp's Instagram extractor only invalidates a stale ``sessionid`` cookie
+    when ``/api/v1/media/<id>/info/`` raises an HTTP error on a login redirect.
+    In practice Instagram often redirects that endpoint to ``/`` with HTTP 200
+    HTML, making ``_download_json`` fail with a ``JSONDecodeError`` and break
+    even public posts. Clear the stale session cookie, retry logged-out so
+    public posts succeed, and report a clear stale-cookie error if the post
+    actually needed login.
+    """
+
+    current_real_extract = InstagramIE._real_extract
+    if getattr(current_real_extract, "_linkdrop_stale_cookie_recovery", False):
+        return
+
+    def real_extract(extractor, url):
+        was_logged_in = bool(extractor._is_logged_in)
+        try:
+            return current_real_extract(extractor, url)
+        except ExtractorError as exc:
+            lowered = str(exc).lower()
+            is_html_json_error = (
+                isinstance(exc.cause, json.JSONDecodeError)
+                or ("failed to parse json" in lowered and "<!doctype" in lowered)
+            )
+            if was_logged_in and is_html_json_error:
+                extractor.report_warning(
+                    "The provided Instagram account cookies are no longer valid"
+                )
+                for domain in extractor._COOKIE_DOMAINS:
+                    extractor.cookiejar.clear(
+                        domain=domain, path="/", name=extractor._AUTH_COOKIE_NAME
+                    )
+                extractor._real_initialize()
+                try:
+                    return current_real_extract(extractor, url)
+                except ExtractorError as fallback_exc:
+                    fallback_lowered = str(fallback_exc).lower()
+                    if (
+                        "empty media response" in fallback_lowered
+                        or "login" in fallback_lowered
+                        or "rate-limit" in fallback_lowered
+                    ):
+                        raise ExtractorError(
+                            INSTAGRAM_STALE_COOKIES_MESSAGE, expected=True
+                        ) from fallback_exc
+                    raise
+            if (
+                was_logged_in
+                and not extractor._is_logged_in
+                and ("empty media response" in lowered or "login" in lowered)
+            ):
+                raise ExtractorError(
+                    INSTAGRAM_STALE_COOKIES_MESSAGE, expected=True
+                ) from exc
+            raise
+
+    real_extract._linkdrop_stale_cookie_recovery = True
+    InstagramIE._real_extract = real_extract
+
+
+_register_instagram_stale_cookie_recovery()
+
 
 def _twitter_photo_result(extractor, status: dict | None, tweet_id: str) -> dict | None:
     """Build an image result for photo-only X/Twitter posts."""
@@ -566,6 +636,10 @@ def _friendly_error(exc: Exception) -> str:
         return message
     if PRIVATE_NETWORK_MESSAGE.lower() in lowered:
         return PRIVATE_NETWORK_MESSAGE
+    if INSTAGRAM_STALE_COOKIES_MESSAGE.lower() in lowered:
+        return INSTAGRAM_STALE_COOKIES_MESSAGE
+    if "[instagram]" in lowered and "failed to parse json" in lowered and "<!doctype" in lowered:
+        return INSTAGRAM_STALE_COOKIES_MESSAGE
     if "unable to download video subtitles" in lowered:
         return "Subtitle gagal diambil dari platform. Coba lagi nanti atau unduh tanpa subtitle."
     if "unsupported url" in lowered and "tiktok.com" in lowered and "/photo/" in lowered:
@@ -663,8 +737,9 @@ def _authentication_options():
 
     try:
         if encoded_cookies:
+            compact_cookies = "".join(encoded_cookies.split())
             temporary = tempfile.NamedTemporaryFile(mode="wb", suffix=".txt", dir=WORK_DIR, delete=False)
-            temporary.write(base64.b64decode(encoded_cookies, validate=True))
+            temporary.write(base64.b64decode(compact_cookies, validate=True))
             temporary.close()
             temporary_path = temporary.name
             yield {"cookiefile": temporary_path}

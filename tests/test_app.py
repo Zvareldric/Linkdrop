@@ -551,6 +551,86 @@ class AppTests(unittest.TestCase):
         with patch.object(media_app, "_impersonation_available", return_value=False):
             self.assertFalse(self.client.get("/api/health").get_json()["impersonation"])
 
+    def test_instagram_html_json_error_maps_to_stale_cookies_message(self):
+        raw = (
+            'ERROR: [Instagram] DhCTo5KzlvE: Failed to parse JSON '
+            '(caused by JSONDecodeError("Expecting value in \'<!DOCTYPE \': line 1 column 1 (char 0)"))'
+        )
+        self.assertEqual(
+            media_app._friendly_error(Exception(raw)),
+            media_app.INSTAGRAM_STALE_COOKIES_MESSAGE,
+        )
+
+    def test_instagram_stale_cookie_recovery_retries_logged_out_and_explains_restricted_posts(self):
+        class FakeCookieJar:
+            def __init__(self):
+                self.cleared = []
+
+            def clear(self, **kwargs):
+                self.cleared.append(kwargs)
+
+        class FakeInstagramExtractor:
+            _AUTH_COOKIE_NAME = "sessionid"
+            _COOKIE_DOMAINS = (".instagram.com",)
+
+            def __init__(self, fallback_result=None, fallback_error=None):
+                self._is_logged_in = True
+                self.cookiejar = FakeCookieJar()
+                self.warnings = []
+                self.initialized = 0
+                self.fallback_result = fallback_result
+                self.fallback_error = fallback_error
+
+            def report_warning(self, message):
+                self.warnings.append(message)
+
+            def _real_initialize(self):
+                self.initialized += 1
+                self._is_logged_in = False
+
+            def inner_extract(self, url):
+                if self._is_logged_in:
+                    cause = json.JSONDecodeError("Expecting value", "<!DOCTYPE html>", 0)
+                    raise media_app.ExtractorError("Failed to parse JSON", cause=cause)
+                if self.fallback_error:
+                    raise self.fallback_error
+                return self.fallback_result
+
+        original_wrapped = media_app.InstagramIE._real_extract
+        try:
+            def fake_real_extract(extractor, url):
+                return extractor.inner_extract(url)
+
+            media_app.InstagramIE._real_extract = fake_real_extract
+            media_app._register_instagram_stale_cookie_recovery()
+
+            public_ie = FakeInstagramExtractor(fallback_result={"id": "Chunk8-jurw"})
+            self.assertEqual(
+                media_app.InstagramIE._real_extract(public_ie, "https://www.instagram.com/reel/Chunk8-jurw/"),
+                {"id": "Chunk8-jurw"},
+            )
+            self.assertEqual(public_ie.initialized, 1)
+            self.assertEqual(public_ie.cookiejar.cleared, [{"domain": ".instagram.com", "path": "/", "name": "sessionid"}])
+
+            restricted_ie = FakeInstagramExtractor(
+                fallback_error=media_app.ExtractorError("Instagram sent an empty media response.", expected=True)
+            )
+            with self.assertRaises(media_app.ExtractorError) as ctx:
+                media_app.InstagramIE._real_extract(restricted_ie, "https://www.instagram.com/reel/DhCTo5KzlvE/")
+            self.assertEqual(str(ctx.exception), media_app.INSTAGRAM_STALE_COOKIES_MESSAGE)
+        finally:
+            media_app.InstagramIE._real_extract = original_wrapped
+
+    def test_cookies_b64_ignores_embedded_newlines(self):
+        payload = b"# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+        encoded = base64.b64encode(payload).decode("ascii")
+        wrapped = encoded[:24] + "\n  " + encoded[24:] + "\n"
+        with patch.dict(os.environ, {"YTDLP_COOKIES_B64": wrapped}, clear=False):
+            with media_app._authentication_options() as auth:
+                cookie_path = Path(auth["cookiefile"])
+                self.assertEqual(cookie_path.read_bytes(), payload)
+            self.assertFalse(cookie_path.exists())
+
     def test_missing_browser_cookie_database_is_actionable(self):
         message = media_app._friendly_error(
             Exception('could not find chrome cookies database in "/tmp/chrome"')
